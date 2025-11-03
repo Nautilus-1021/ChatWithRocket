@@ -1,7 +1,12 @@
 [package]
 name = "satellisation"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+
+[profile.release]
+lto = true
+opt-level = 3
+strip = true
 
 [dependencies]
 rocket = { version = "0.5.1", features = ["json", "tls"] }

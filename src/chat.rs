@@ -1,20 +1,15 @@
 use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, LazyLock
-    },
-    task::{Context, Poll, Waker}
+    collections::HashMap, future::Future, pin::Pin, sync::{
+        Arc, LazyLock, atomic::{AtomicBool, AtomicUsize, Ordering}
+    }, task::{Context, Poll, Waker}
 };
 
-use rocket::{futures::SinkExt, get, tokio::task::block_in_place, State};
+use rocket::{State, futures::{SinkExt, stream::SplitSink}, get, tokio::{sync::Mutex, task::block_in_place}};
 use rocket_dyn_templates::{context, Template};
-use ws::{Message, WebSocket};
+use ws::{Message, WebSocket, stream::DuplexStream};
 use rocket::tokio::{
-    sync::{broadcast, RwLock},
-    task, select, join
+    sync::RwLock,
+    task, select
 };
 use rocket::futures::{FutureExt, StreamExt};
 use rocket::serde::{Serialize, json::Json};
@@ -25,31 +20,17 @@ pub static WAKER_CENTRAL: LazyLock<WakerCentral> = LazyLock::new(|| {
 });
 
 #[get("/subscribe?<room_num>")]
-pub async fn subscribe<'ro>(ws: WebSocket, rooms: &'ro State<Rooms>, room_num: usize) -> ws::Channel<'ro> {
-    let res = if let Some(room) = rooms.0.read().await.get(&room_num) {
-        Some((room.clone(), room.subscribe()))
-    } else { None };
-
-    let (sender, mut receiver) = match res {
-        Some(val) => val,
-        None => {
-            let broadcast_channel = broadcast::channel(5);
-            rooms.0.write().await.insert(room_num, broadcast_channel.0.clone());
-            broadcast_channel
-        }
-    };
+pub async fn subscribe(ws: WebSocket, clients: &State<Clients>, room_num: usize) -> ws::Channel<'_> {
+    let clients = (*clients).clone();
 
     ws.channel(move |stream| { Box::pin(async move {
-        let (mut ws_sender, mut ws_receiver) = stream.split();
-        let should_close_master = Arc::new(AtomicBool::new(false));
+        let (ws_sender, mut ws_receiver) = stream.split();
         let client_id = CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        clients.register(room_num, ws_sender, client_id).await;
 
-        let should_close = should_close_master.clone();
         let inbound = task::spawn(async move {
             let mut should_close_fut = ShouldCloseAsync {
-                client_id,
-                client_status: should_close.clone(),
-                side: false
+                client_id
             }.fuse();
 
             loop {
@@ -63,23 +44,20 @@ pub async fn subscribe<'ro>(ws: WebSocket, rooms: &'ro State<Rooms>, room_num: u
                                     Ok(msg) => {
                                         match msg {
                                             Message::Text(msgstr) => {
-                                                sender.send(msgstr).unwrap();
+                                                clients.send_message(room_num, msgstr).await;
                                             }
                                             Message::Close(_close_event) => {
-                                                should_close.store(true, Ordering::Release);
                                                 break
                                             }
                                             _ => ()
                                         }
                                     }
                                     Err(_errmsg) => {
-                                        should_close.store(true, Ordering::Release);
                                         break
                                     }
                                 }
                             }
                             None => {
-                                should_close.store(true, Ordering::Release);
                                 break
                             }
                         }
@@ -88,39 +66,7 @@ pub async fn subscribe<'ro>(ws: WebSocket, rooms: &'ro State<Rooms>, room_num: u
             }
         });
 
-        let should_close = should_close_master;
-        let outbound = task::spawn(async move {
-            let mut should_close_fut = ShouldCloseAsync {
-                client_id,
-                client_status: should_close.clone(),
-                side: true
-            };
-
-            loop {
-                select! {
-                    biased;
-                    _ = &mut should_close_fut => break,
-                    opterrmsg = receiver.recv() => {
-                        match opterrmsg {
-                            Ok(msg) => {
-                                ws_sender.send(Message::Text(msg)).await.unwrap();
-                            }
-                            Err(errmsg) => {
-                                match errmsg {
-                                    broadcast::error::RecvError::Closed => {
-                                        should_close.store(true, Ordering::Release);
-                                        break
-                                    }
-                                    _ => ()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        let _ = join!(inbound, outbound);
+        let _ = inbound.await;
 
         Ok(())
     })})
@@ -132,12 +78,14 @@ pub fn accueil_chat() -> Template {
 }
 
 #[get("/rooms")]
-pub async fn get_rooms(rooms: &State<Rooms>) -> Json<Vec<RoomDetails>> {
-    let rooms = rooms.0
-        .read().await.iter()
-        .map(|(room_id, room_sender)| { RoomDetails { id: *room_id, num_clients: room_sender.receiver_count() } })
-        .collect::<Vec<_>>();
-    Json(rooms)
+pub async fn get_rooms(rooms: &State<Clients>) -> Json<Vec<RoomDetails>> {
+    let mut rooms_details = Vec::new();
+    
+    for (room_id, room) in rooms.rooms.read().await.iter() {
+        rooms_details.push(RoomDetails { id: *room_id, num_clients: room.lock().await.clients.len() });
+    }
+
+    Json(rooms_details)
 }
 
 #[derive(Serialize)]
@@ -147,23 +95,19 @@ pub struct RoomDetails {
     num_clients: usize
 }
 
-pub struct Rooms(pub RwLock<HashMap<usize, broadcast::Sender<String>>>);
-
 pub static GLOBAL_SHUTDOWN_SIGNAL: AtomicBool = AtomicBool::new(false);
 
 struct ShouldCloseAsync{
-    client_status: Arc<AtomicBool>,
-    client_id: usize,
-    side: bool
+    client_id: usize
 }
 
 impl Future for ShouldCloseAsync {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        WAKER_CENTRAL.add_waker(self.client_id, cx.waker(), self.side);
+        WAKER_CENTRAL.add_waker(self.client_id, cx.waker());
 
-        if self.client_status.load(Ordering::Acquire) || GLOBAL_SHUTDOWN_SIGNAL.load(Ordering::Acquire) {
+        if GLOBAL_SHUTDOWN_SIGNAL.load(Ordering::Acquire) {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -171,34 +115,16 @@ impl Future for ShouldCloseAsync {
     }
 }
 
-pub struct WakerCentral(std::sync::Mutex<HashMap<usize, (Option<Waker>, Option<Waker>)>>);
+pub struct WakerCentral(std::sync::Mutex<HashMap<usize, Waker>>);
 
 impl WakerCentral {
-    fn add_waker(&self, client_id: usize, waker_to_register: &Waker, sender_side: bool) {
+    fn add_waker(&self, client_id: usize, waker_to_register: &Waker) {
         let mut wakers = self.0.lock().unwrap();
 
         if let Some(waker) = wakers.get_mut(&client_id) {
-            if sender_side {
-                if let Some(waker) = &mut waker.0 {
-                    waker.clone_from(waker_to_register);
-                } else {
-                    waker.0 = Some(waker_to_register.clone());
-                }
-            } else {
-                if let Some(waker) = &mut waker.1 {
-                    waker.clone_from(waker_to_register);
-                } else {
-                    waker.1 = Some(waker_to_register.clone());
-                }
-            }
+            waker.clone_from(waker_to_register);
         } else {
-            let tuple = if sender_side {
-                (Some(waker_to_register.clone()), None)
-            } else {
-                (None, Some(waker_to_register.clone()))
-            };
-
-            wakers.insert(client_id, tuple);
+            wakers.insert(client_id, waker_to_register.clone());
         }
     }
 
@@ -207,13 +133,63 @@ impl WakerCentral {
             self.0.lock()
         }).unwrap();
 
-        for wakers in wakers_hashmap.values_mut() {
-            if let Some(waker) = wakers.0.take() {
-                waker.wake();
-            }
-            if let Some(waker) = wakers.1.take() {
-                waker.wake();
-            }
+        for (_, waker) in wakers_hashmap.drain() {
+            waker.wake();
         }
     }
 }
+
+#[derive(Clone)]
+pub struct Clients {
+    rooms: Arc<RwLock<HashMap<usize, Mutex<Room>>>>
+}
+
+impl Clients {
+    pub fn new() -> Self {
+        Self {
+            rooms: Arc::new(RwLock::new(HashMap::new()))
+        }
+    }
+
+    async fn register(&self, room: usize, client_tx: SplitSink<DuplexStream, Message>, client_id: usize) {
+        let client_socket = ClientSocket { client_id, client_tx };
+
+        if let Some(room) = self.rooms.read().await.get(&room) {
+            room.lock().await.clients.push(client_socket);
+        } else {
+            self.rooms.write().await.insert(room, Mutex::new(Room { clients: vec![client_socket] }));
+        }
+    }
+
+    async fn send_message(&self, room: usize, message: String) {
+        for client in &mut self.rooms.read().await.get(&room).unwrap().lock().await.clients {
+            client.client_tx.send(Message::Text(message.clone())).await.unwrap()
+        }
+    }
+}
+
+struct Room {
+    clients: Vec<ClientSocket>
+}
+
+struct ClientSocket {
+    client_id: usize,
+    client_tx: SplitSink<DuplexStream, Message>
+}
+
+/*trait AsyncMap<F, U, T>
+where F: AsyncFnOnce(T) -> U {
+    type Output;
+    async fn async_map(self, map: F) -> Self::Output;
+}
+
+impl <F, U, T> AsyncMap<F, U, T> for Option<T>
+where F: AsyncFnOnce(T) -> U {
+    type Output = Option<U>;
+    async fn async_map(self, map: F) -> Self::Output {
+        match self {
+            Some(val) => Some(map(val).await),
+            None => None
+        }
+    }
+}*/

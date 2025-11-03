@@ -1,7 +1,7 @@
-use std::{collections::HashMap, sync::atomic::Ordering};
+use std::{sync::atomic::Ordering};
 
 use rocket::{
-    fairing::AdHoc, fs::{relative, FileServer}, get, launch, response::Redirect, routes, tokio::sync::RwLock, uri
+    fairing::AdHoc, fs::{relative, FileServer}, get, launch, response::Redirect, routes, uri
 };
 use ws::WebSocket;
 use rocket_dyn_templates::{Template, context};
@@ -19,7 +19,7 @@ fn rocket() -> _ {
             chat::GLOBAL_SHUTDOWN_SIGNAL.store(true, Ordering::Release);
             chat::WAKER_CENTRAL.close_connections().await;
         })))
-        .manage(chat::Rooms(RwLock::new(HashMap::new())))
+        .manage(chat::Clients::new())
 }
 
 #[get("/?<name>")]
