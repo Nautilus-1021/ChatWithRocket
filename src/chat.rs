@@ -1,27 +1,38 @@
 use std::{
-    collections::HashMap, future::Future, pin::Pin, sync::{
-        Arc, LazyLock, atomic::{AtomicBool, AtomicUsize, Ordering}
-    }, task::{Context, Poll, Waker}
+    collections::HashMap, sync::{
+        Arc, atomic::{AtomicUsize, Ordering}
+    }
 };
 
-use rocket::{State, futures::{SinkExt, stream::SplitSink}, get, tokio::{sync::Mutex, task::block_in_place}};
+use rocket::{State, futures::{SinkExt, stream::SplitSink}, get, tokio::sync::Mutex};
 use rocket_dyn_templates::{context, Template};
 use ws::{Message, WebSocket, stream::DuplexStream};
 use rocket::tokio::{
-    sync::RwLock,
+    sync::{RwLock, watch},
     task, select
 };
-use rocket::futures::{FutureExt, StreamExt};
+use rocket::futures::StreamExt;
 use rocket::serde::{Serialize, json::Json};
 
 static CLIENT_COUNTER: AtomicUsize = AtomicUsize::new(0);
-pub static WAKER_CENTRAL: LazyLock<WakerCentral> = LazyLock::new(|| {
-    WakerCentral(std::sync::Mutex::new(HashMap::new()))
-});
+
+pub struct ShutdownBroadcast {
+    pub sender: watch::Sender<bool>,
+    receiver: watch::Receiver<bool>
+}
+
+impl ShutdownBroadcast {
+    pub fn new() -> Self {
+        let (sender, receiver) = watch::channel(false);
+        Self { sender, receiver }
+    }
+}
 
 #[get("/subscribe?<room_num>")]
-pub async fn subscribe(ws: WebSocket, clients: &State<Clients>, room_num: usize) -> ws::Channel<'_> {
+pub async fn subscribe<'ch>(ws: WebSocket, clients: &State<Clients>, shutdown_broadcast: &State<ShutdownBroadcast>, room_num: usize) -> ws::Channel<'ch> {
     let clients = (*clients).clone();
+    let mut shutdown_receiver = shutdown_broadcast.receiver.clone();
+    shutdown_receiver.mark_unchanged();
 
     ws.channel(move |stream| { Box::pin(async move {
         let (ws_sender, mut ws_receiver) = stream.split();
@@ -29,14 +40,17 @@ pub async fn subscribe(ws: WebSocket, clients: &State<Clients>, room_num: usize)
         clients.register(room_num, ws_sender, client_id).await;
 
         let inbound = task::spawn(async move {
-            let mut should_close_fut = ShouldCloseAsync {
-                client_id
-            }.fuse();
-
             loop {
                 select! {
                     biased;
-                    _ = &mut should_close_fut => break,
+                    msg = shutdown_receiver.changed() => {
+                        if msg.is_err() {
+                            break;
+                        }
+                        if *shutdown_receiver.borrow() {
+                            break;
+                        }
+                    },
                     optmsg = ws_receiver.next() => {
                         match optmsg {
                             Some(opterrmsg) => {
@@ -95,50 +109,6 @@ pub struct RoomDetails {
     num_clients: usize
 }
 
-pub static GLOBAL_SHUTDOWN_SIGNAL: AtomicBool = AtomicBool::new(false);
-
-struct ShouldCloseAsync{
-    client_id: usize
-}
-
-impl Future for ShouldCloseAsync {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        WAKER_CENTRAL.add_waker(self.client_id, cx.waker());
-
-        if GLOBAL_SHUTDOWN_SIGNAL.load(Ordering::Acquire) {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
-pub struct WakerCentral(std::sync::Mutex<HashMap<usize, Waker>>);
-
-impl WakerCentral {
-    fn add_waker(&self, client_id: usize, waker_to_register: &Waker) {
-        let mut wakers = self.0.lock().unwrap();
-
-        if let Some(waker) = wakers.get_mut(&client_id) {
-            waker.clone_from(waker_to_register);
-        } else {
-            wakers.insert(client_id, waker_to_register.clone());
-        }
-    }
-
-    pub async fn close_connections(&self) {
-        let mut wakers_hashmap = block_in_place(|| {
-            self.0.lock()
-        }).unwrap();
-
-        for (_, waker) in wakers_hashmap.drain() {
-            waker.wake();
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Clients {
     rooms: Arc<RwLock<HashMap<usize, Mutex<Room>>>>
@@ -161,9 +131,31 @@ impl Clients {
         }
     }
 
-    async fn send_message(&self, room: usize, message: String) {
-        for client in &mut self.rooms.read().await.get(&room).unwrap().lock().await.clients {
-            client.client_tx.send(Message::Text(message.clone())).await.unwrap()
+    async fn send_message(&self, room_id: usize, message: String) {
+        let mut disconnected_clients = Vec::new();
+        for client in &mut self.rooms.read().await.get(&room_id).unwrap().lock().await.clients {
+            if let Err(errmsg) = client.client_tx.send(Message::Text(message.clone())).await {
+                if matches!(errmsg, ws::result::Error::ConnectionClosed) {
+                    disconnected_clients.push(client.client_id);
+                }
+            }
+        }
+
+        if !disconnected_clients.is_empty() {
+            let rooms_guard = self.rooms.read().await;
+            let mut room = rooms_guard.get(&room_id).unwrap().lock().await;
+            for disconnected_client in disconnected_clients {
+                let idx = room.clients
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, client)|
+                        if client.client_id == disconnected_client { Some(idx) } else { None }
+                    );
+
+                if let Some(idx) = idx {
+                    room.clients.swap_remove(idx);
+                }
+            }
         }
     }
 }

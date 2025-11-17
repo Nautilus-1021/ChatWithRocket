@@ -1,7 +1,5 @@
-use std::{sync::atomic::Ordering};
-
 use rocket::{
-    fairing::AdHoc, fs::{relative, FileServer}, get, launch, response::Redirect, routes, uri
+    fairing::AdHoc, fs::{FileServer, relative}, get, launch, response::Redirect, routes, uri
 };
 use ws::WebSocket;
 use rocket_dyn_templates::{Template, context};
@@ -15,11 +13,15 @@ fn rocket() -> _ {
         .mount("/static", FileServer::from(relative!("static")))
         .mount("/chat", routes![chat::subscribe, chat::accueil_chat, chat::get_rooms])
         .attach(Template::fairing())
-        .attach(AdHoc::on_shutdown("Chat shutdown", |_rocket| Box::pin(async move {
-            chat::GLOBAL_SHUTDOWN_SIGNAL.store(true, Ordering::Release);
-            chat::WAKER_CENTRAL.close_connections().await;
+        .attach(AdHoc::on_shutdown("Chat shutdown", |rocket| Box::pin(async move {
+            if let Some(channel) = rocket.state::<chat::ShutdownBroadcast>() {
+                if channel.sender.send(true).is_err() {
+                    println!("No client connected");
+                }
+            }
         })))
         .manage(chat::Clients::new())
+        .manage(chat::ShutdownBroadcast::new())
 }
 
 #[get("/?<name>")]
