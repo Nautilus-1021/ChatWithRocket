@@ -1,5 +1,3 @@
-import { encode } from "./msgpack/index.mjs"
-
 document.addEventListener("DOMContentLoaded", async (event) => {
     const response = await fetch("/chat/rooms");
     const rooms = await response.json();

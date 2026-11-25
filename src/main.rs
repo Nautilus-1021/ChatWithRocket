@@ -2,7 +2,7 @@ use rocket::{
     fairing::AdHoc, fs::{FileServer, relative}, get, launch, response::Redirect, routes, uri
 };
 use ws::WebSocket;
-use rocket_dyn_templates::{Template, context};
+use rocket_dyn_templates::{Template, Templating, context};
 
 mod chat;
 
@@ -12,7 +12,7 @@ fn rocket() -> _ {
         .mount("/", routes![accueil, ws_echo, favicon])
         .mount("/static", FileServer::from(relative!("static")))
         .mount("/chat", routes![chat::subscribe, chat::accueil_chat, chat::get_rooms])
-        .attach(Template::fairing())
+        .attach(Templating::new())
         .attach(AdHoc::on_shutdown("Chat shutdown", |rocket| Box::pin(async move {
             if let Some(channel) = rocket.state::<chat::ShutdownBroadcast>() {
                 if channel.sender.send(true).is_err() {
@@ -27,7 +27,7 @@ fn rocket() -> _ {
 #[get("/?<name>")]
 fn accueil(name: &str) -> Template {
     Template::render(
-        "accueil",
+        "accueil.html",
         context! {
             name: name
         }

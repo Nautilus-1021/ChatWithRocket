@@ -6,10 +6,10 @@ use std::{
 
 use rocket::{State, futures::{SinkExt, stream::SplitSink}, get, tokio::sync::Mutex};
 use rocket_dyn_templates::{context, Template};
-use ws::{Message, WebSocket, stream::DuplexStream};
+use ws::{Message, WebSocket, stream::DuplexStream, Utf8Bytes};
 use rocket::tokio::{
     sync::{RwLock, watch},
-    task, select
+    select
 };
 use rocket::futures::StreamExt;
 use rocket::serde::{Serialize, json::Json};
@@ -39,48 +39,44 @@ pub async fn subscribe<'ch>(ws: WebSocket, clients: &State<Clients>, shutdown_br
         let client_id = CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed);
         clients.register(room_num, ws_sender, client_id).await;
 
-        let inbound = task::spawn(async move {
-            loop {
-                select! {
-                    biased;
-                    msg = shutdown_receiver.changed() => {
-                        if msg.is_err() {
-                            break;
-                        }
-                        if *shutdown_receiver.borrow() {
-                            break;
-                        }
-                    },
-                    optmsg = ws_receiver.next() => {
-                        match optmsg {
-                            Some(opterrmsg) => {
-                                match opterrmsg {
-                                    Ok(msg) => {
-                                        match msg {
-                                            Message::Text(msgstr) => {
-                                                clients.send_message(room_num, msgstr).await;
-                                            }
-                                            Message::Close(_close_event) => {
-                                                break
-                                            }
-                                            _ => ()
+        loop {
+            select! {
+                biased;
+                msg = shutdown_receiver.changed() => {
+                    if msg.is_err() {
+                        break;
+                    }
+                    if *shutdown_receiver.borrow() {
+                        break;
+                    }
+                },
+                optmsg = ws_receiver.next() => {
+                    match optmsg {
+                        Some(opterrmsg) => {
+                            match opterrmsg {
+                                Ok(msg) => {
+                                    match msg {
+                                        Message::Text(msgstr) => {
+                                            clients.send_message(room_num, msgstr).await;
                                         }
-                                    }
-                                    Err(_errmsg) => {
-                                        break
+                                        Message::Close(_close_event) => {
+                                            break
+                                        }
+                                        _ => ()
                                     }
                                 }
+                                Err(_errmsg) => {
+                                    break
+                                }
                             }
-                            None => {
-                                break
-                            }
+                        }
+                        None => {
+                            break
                         }
                     }
                 }
             }
-        });
-
-        let _ = inbound.await;
+        }
 
         Ok(())
     })})
@@ -88,7 +84,7 @@ pub async fn subscribe<'ch>(ws: WebSocket, clients: &State<Clients>, shutdown_br
 
 #[get("/")]
 pub fn accueil_chat() -> Template {
-    Template::render("chat", context! {})
+    Template::render("chat.html", context! {})
 }
 
 #[get("/rooms")]
@@ -131,7 +127,7 @@ impl Clients {
         }
     }
 
-    async fn send_message(&self, room_id: usize, message: String) {
+    async fn send_message(&self, room_id: usize, message: Utf8Bytes) {
         let mut disconnected_clients = Vec::new();
         for client in &mut self.rooms.read().await.get(&room_id).unwrap().lock().await.clients {
             if let Err(errmsg) = client.client_tx.send(Message::Text(message.clone())).await {
