@@ -9,6 +9,6 @@ opt-level = 3
 strip = true
 
 [dependencies]
-rocket = { version = "0.5.4", features = ["json", "tls"] }
+rocket = { version = "0.5.5", features = ["json", "tls"] }
 rocket_dyn_templates = { version = "0.3.0", features = ["tera"] }
 ws = { package = "rocket_ws", version = "0.2.0" }
